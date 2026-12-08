@@ -23,6 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -132,13 +133,77 @@ class LedgerRaceTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("non-loopback", result.stderr)
 
+    def test_default_invocation_with_a_bare_log_path_starts(self) -> None:
+        env = dict(os.environ)
+        env.pop("KB_MIRROR_LOG", None)
+        env.pop("KB_MIRROR_DB", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(HERE / "mirror.py"), "--listen", "127.0.0.1:0",
+             "--target", "http://127.0.0.1:9/mcp"],
+            cwd=self.tmp.name, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            time.sleep(0.8)
+            if proc.poll() is not None:
+                _, err = proc.communicate(timeout=5)
+                self.fail(f"default invocation exited {proc.returncode}: {err}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertIsNotNone(proc.returncode)
+
+    def test_runtime_collision_is_reported_in_status_and_manifest(self) -> None:
+        m = mirror.Mirror(target="http://127.0.0.1:9/mcp", queue_ms=20, log_path=str(self.log))
+        self.assertEqual(m._emit_rotation({"event": "rotation", "isotope": "x"}), "r000001")
+        _rotation(str(self.log), "r000001", "2026-01-01T00:00:02Z")
+        m._emit_rotation({"event": "rotation", "isotope": "y"})
+        self.assertIn("r000001", m.ledger_duplicates)
+        self.assertEqual(m.status()["ledger_duplicates"], m.ledger_duplicates)
+        self.assertEqual(m.manifest()["enforcement"]["duplicates"],
+                         "enforced-at-start, reported")
+        self.assertEqual(m.manifest()["enforcement"]["ledger_duplicates"], 1)
+
     def test_trace_fixture_detects_a_gap_and_a_collision_separately(self) -> None:
         report = trace.probe_fixture()
         self.assertTrue(report["loss_detected"])
         self.assertTrue(report["collision_detected"])
         self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["intents"], report["true_intents"])
         self.assertTrue(any(g["missing"] for g in report["gaps"].values()))
         self.assertTrue(any(g["duplicates"] for g in report["gaps"].values()))
+
+    def test_live_gaps_ignore_a_cache_hit_rotation(self) -> None:
+        responses = [
+            {"mirror": "mirror-a", "observation": "r000001", "rotation": "r000001",
+             "provider": "svc", "isotope": "intent.x", "cached": False},
+            {"mirror": "mirror-a", "observation": None, "rotation": "r000001",
+             "provider": None, "isotope": "intent.x", "cached": True},
+        ]
+        original = trace.call
+        trace.call = lambda *args, **kwargs: responses.pop(0)
+        self.addCleanup(setattr, trace, "call", original)
+        report = trace.probe_live("http://127.0.0.1:9/", intents=[("a", {}), ("b", {})])
+        self.assertEqual(report["gaps"]["mirror-a"]["duplicates"], [])
+        self.assertTrue(report["gapless"])
+
+    def test_live_gaps_report_a_missing_id_and_fail_the_verdict(self) -> None:
+        responses = [
+            {"mirror": "mirror-a", "observation": "r000001", "rotation": "r000001",
+             "provider": "svc", "isotope": "intent.x", "cached": False},
+            {"mirror": "mirror-a", "observation": "r000003", "rotation": "r000003",
+             "provider": "svc", "isotope": "intent.y", "cached": False},
+        ]
+        original = trace.call
+        trace.call = lambda *args, **kwargs: responses.pop(0)
+        self.addCleanup(setattr, trace, "call", original)
+        report = trace.probe_live("http://127.0.0.1:9/", intents=[("a", {}), ("b", {})])
+        self.assertEqual(report["gaps"]["mirror-a"]["missing"], [2])
+        self.assertEqual(report["verdict"], "drift")
 
 
 if __name__ == "__main__":

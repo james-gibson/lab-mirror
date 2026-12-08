@@ -375,6 +375,7 @@ class Mirror:
         # Byte offset already scanned, so the cross-process allocation sync reads
         # only lines another process appended since this one last looked.
         self._ledger_pos = 0
+        self.ledger_seen: dict[str, list[str]] = {}
         self.ledger_duplicates: dict[str, list[str]] = {}
         self._resume_ledger()
         if self.ledger_duplicates and not accept_duplicate_ledger:
@@ -531,6 +532,8 @@ class Mirror:
             "enforcement": {
                 "off_surface": "enforced",
                 "list_changed": "enforced",
+                "duplicates": "enforced-at-start, reported",
+                "ledger_duplicates": len(self.ledger_duplicates),
                 "prices": "declared: none set",
             },
             "classes": {"reads": sorted(reads), "mutations": sorted(mutations)},
@@ -711,8 +714,14 @@ class Mirror:
     def _key(self, name: str, args: dict) -> str:
         return hashlib.sha256(json.dumps([name, args], sort_keys=True).encode()).hexdigest()
 
-    def _scan_ledger(self, offset: int) -> tuple[int, dict[str, list[str]], int]:
+    def _scan_ledger(self, offset: int,
+                     known: dict[str, list[str]] | None = None) -> tuple[int, dict[str, list[str]], int]:
         """Rotation ids from `offset` to EOF: highest, duplicates, and the new offset.
+
+        `known` is the id history already seen; passing it makes a new line that
+        reuses an old id visible as a duplicate instead of comparing the new
+        chunk only against itself. The mirror keeps one such map for the life of
+        the process.
 
         Only records whose `event` is `rotation` are ledger lines. A cache hit can
         carry the rotation id of the call that filled it, so keying on the field
@@ -721,9 +730,13 @@ class Mirror:
         Returns the duplicates as `{id: [timestamp, …]}`, which is what makes a
         collision nameable after the fact — the id alone cannot say which instance
         wrote which line (local-time#265).
+
+        A torn or invalid line is skipped here so a restart can still resume; the
+        trace reports the missing id as a gap. Do not silently repair the line:
+        the skipped id is the finding.
         """
         highest = 0
-        seen: dict[str, list[str]] = {}
+        seen: dict[str, list[str]] = {} if known is None else known
         try:
             with open(self.log_path, "rb") as fh:
                 fh.seek(offset)
@@ -740,7 +753,8 @@ class Mirror:
                         seen.setdefault(rid, []).append(rec.get("ts") or "?")
                 pos = fh.tell()
         except OSError:
-            return highest, {}, offset
+            duplicates = {rid: stamps for rid, stamps in seen.items() if len(stamps) > 1}
+            return highest, duplicates, offset
         duplicates = {rid: stamps for rid, stamps in seen.items() if len(stamps) > 1}
         return highest, duplicates, pos
 
@@ -756,7 +770,8 @@ class Mirror:
         The scan records duplicates so `LedgerCollision` can refuse the start
         (local-time#265).
         """
-        highest, duplicates, pos = self._scan_ledger(0)
+        self.ledger_seen = {}
+        highest, duplicates, pos = self._scan_ledger(0, self.ledger_seen)
         self._ledger_pos = pos
         self.ledger_duplicates = duplicates
         if highest:
@@ -783,7 +798,13 @@ class Mirror:
                 os.close(fd)
 
     def _sync_ledger(self) -> None:
-        """Advance the cursor over lines another process wrote, under the flock."""
+        """Advance the cursor over lines another process wrote, under the flock.
+
+        A truncated or rotated log resets the byte cursor but never the id
+        sequence: the next segment starts at the next id, not at r000001. The
+        trace only checks between the first and last id it sees, so run it against
+        the old segment too; the boundary is not inferable from the new file.
+        """
         try:
             size = os.path.getsize(self.log_path)
         except OSError:
@@ -792,13 +813,12 @@ class Mirror:
             self._ledger_pos = 0
         if size == self._ledger_pos:
             return
-        highest, duplicates, pos = self._scan_ledger(self._ledger_pos)
+        highest, duplicates, pos = self._scan_ledger(self._ledger_pos, self.ledger_seen)
         self._ledger_pos = pos
         if highest > self.ledger_seq:
             self.ledger_seq = highest
             self.rotation_id = f"r{highest:06d}"
-        for rid, stamps in duplicates.items():
-            self.ledger_duplicates.setdefault(rid, []).extend(stamps)
+        self.ledger_duplicates = duplicates
 
     def _log(self, rec: dict) -> None:
         """Best-effort append for events that are not ledger records."""
@@ -850,10 +870,15 @@ class Mirror:
         with self._ledger_flock(), self.ledger_lock:
             self._sync_ledger()
             next_id = f"r{self.ledger_seq + 1:06d}"
-            if not self._emit({**rec, "rotation": next_id}):
+            entry = {**rec, "rotation": next_id}
+            if not self._emit(entry):
                 with self.lock:
                     self.stats["unrecorded"] = self.stats.get("unrecorded", 0) + 1
                 return None
+            # Keep the in-memory id history current with our own line; otherwise
+            # a later duplicate of this id would be compared only with the new
+            # chunk and reported as clean.
+            self.ledger_seen.setdefault(next_id, []).append(entry.get("ts") or "?")
             self.ledger_seq += 1
             self.rotation_id = next_id
             self._ledger_pos = os.path.getsize(self.log_path)
@@ -1191,6 +1216,7 @@ class Mirror:
             "rung": self.rot.rung,
             "state": self.rot.state,
             "rotations": self.rot.rotations,
+            "ledger_duplicates": self.ledger_duplicates,
             "catalog": 0 if self.catalog is None else len(self.catalog),
             "cache_entries": len(self.cache),
             "scoped_repo": self.repo,
@@ -1283,6 +1309,19 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, obj, headers)
 
 
+def prepare_log_path(path: str) -> None:
+    """Create the log's parent directory only when it has one.
+
+    A bare filename (the documented default) has an empty dirname, and
+    ``os.makedirs("")`` raises ``FileNotFoundError`` regardless of
+    ``exist_ok``. Keeping the empty case out of ``makedirs`` is what makes
+    ``python3 mirror.py`` start.
+    """
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", default="127.0.0.1:8587")
@@ -1307,7 +1346,7 @@ MCP allows for namespacing)")
     if host not in {"127.0.0.1", "::1", "localhost"}:
         print("refusing a non-loopback bind: the mirror has no inbound auth", file=os.sys.stderr)
         return 2
-    os.makedirs(os.path.dirname(args.log), exist_ok=True)
+    prepare_log_path(args.log)
 
     try:
         m = Mirror(args.target, args.queue_ms, args.log, args.shim, args.db, args.spawn,

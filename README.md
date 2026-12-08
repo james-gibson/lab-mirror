@@ -33,10 +33,15 @@ The fix has four parts:
 - refusal by default (`LedgerCollision`) when the existing log contains a
   duplicate id, naming the colliding ids;
 - `--accept-duplicate-ledger` as an explicit historical override, which resumes
-  from the highest id and never renumbers the existing lines.
+  from the highest id and never renumbers the existing lines;
+- runtime collisions reported in `/status` and in the `manifest` enforcement
+  map, because a mid-run collision from a mixed-version process is still a
+  finding even when it cannot be refused at startup.
 
-The trace reports `missing` and `duplicates` separately. A gap and a collision
-are different findings; neither is normal.
+The trace reports `missing` and `duplicates` separately, and the live probe
+computes the same gaps. A cache hit carries a rotation id but no observation id,
+so it is not counted as a collision. A gap and a collision are different
+findings; neither is normal.
 
 ## Safety
 
@@ -66,25 +71,28 @@ python3 -m unittest discover -v
 python3 redteam/issue-248-trace.py --offline
 ```
 
-The test suite requires a POSIX host (`fcntl`). The race test uses a POSIX
-`fork` start method and allocates 80 ids across two processes; it asserts the
-exact sequence `r000001` .. `r000080`, not merely that the ids are unique.
+The test suite requires a POSIX host (`fcntl`). It runs the original 43 tests
+plus nine ledger/guard tests. The race test uses a POSIX `fork` start method and
+allocates 80 ids across two processes; it asserts the exact sequence
+`r000001` .. `r000080`, not merely that the ids are unique. The guard test also
+starts the default invocation with a bare `--log` filename.
 
 ## Layout
 
 ```
 mirror.py                       the loopback proxy and ledger allocator
 test_mirror.py                  the original unit suite (43 tests)
-test_ledger.py                  race, refusal, override, guard, trace-fixture tests
+test_ledger.py                  race, refusal, override, default-start, runtime, live-gap tests
 redteam/issue-248-trace.py      the cross-node counting and gap/collision probe
 ```
 
 ## Source
 
-Copied from the private `kb` vault on 2026-12-08. The allocation and refusal
-behaviour is unchanged from the source. The default `--log` and `--db` paths
-were made portable (`KB_MIRROR_LOG`, `KB_MIRROR_DB`) so the public copy does not
-carry a machine-specific path.
+Copied from the private `kb` vault on 2026-12-08, with the same source fixes
+applied in both places. The default `--log` is `kb-mirror.jsonl` in the current
+directory; a parent directory is created only when the path has one. The
+`--db` path is optional (`KB_MIRROR_DB`), so the public copy does not carry a
+machine-specific path.
 
 The declaration, curve and research artifacts for local-time#248 are not in this
 repository; this repo is the ledger and trace only.

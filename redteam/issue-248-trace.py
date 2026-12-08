@@ -89,10 +89,14 @@ def gaps(obs):
     arithmetic — which this used to do with `sorted(set(ids))` — reported a
     collision as "no gap", which is exactly the ambiguity the ledger exists to
     remove.
+
+    Only `observation` is a ledger id. A cache hit carries a rotation id but no
+    observation id; falling back to `rotation` would report every cache hit as a
+    duplicate, which is the false positive this function exists to prevent.
     """
     out = {}
     for o in obs:
-        rid = o.get("observation") or o.get("rotation") or ""
+        rid = o.get("observation") or ""
         if not rid.startswith("r") or not rid[1:].isdigit():
             continue
         out.setdefault(o["mirror"], []).append(int(rid[1:]))
@@ -144,11 +148,19 @@ def probe_fixture(seed=SEED):
             observers.append(mirrors[(mirrors.index(observers[0]) + 1) % 3])
         for m in sorted(set(observers)):
             rotations[m] += 1
-            obs.append({"mirror": m, "ledger": ledger[m], "rotation": "r%06d" % rotations[m],
+            rid = "r%06d" % rotations[m]
+            obs.append({"mirror": m, "ledger": ledger[m], "rotation": rid,
+                        "observation": rid,
                         "provider": "svc-%s" % m, "isotope": iso, "tick": 1000 + i // 2})
             ledger[m] += 1
 
-    dropped = obs.pop(5)                                 # a line that never landed
+    # Drop one observation of an intent that still has another observation, so
+    # the id gap is visible without also deleting the intent from the observed
+    # count. A sole observation would make "intents == 12" fail for the honest
+    # fixture, which is not the dedup bug this test is for.
+    dropped_index = next(i for i, o in enumerate(obs)
+                         if sum(1 for other in obs if other["isotope"] == o["isotope"]) > 1)
+    dropped = obs.pop(dropped_index)                     # a line that never landed
     ledger[dropped["mirror"]] += 1                       # ...so its id is skipped
 
     # A second failure mode, distinct from the drop: two observations given one id.
@@ -175,6 +187,7 @@ def probe_fixture(seed=SEED):
         "collision_detected": collision_detected,
         "gaps": g,
         "verdict": "pass" if (loss_detected and collision_detected
+                              and counted["intents"] == 12
                               and counted["max_fanout"] >= 3
                               and counted["per_node_max"] < 12
                               and counted["observations"] > counted["intents"]) else "violation",
@@ -234,6 +247,31 @@ def peer_observations(path, isotopes):
     return seen
 
 
+def ledger_rows(path):
+    """Every rotation line in a mirror ledger, as a gap-check observation.
+
+    A ledger line stores its id under `rotation`; `gaps()` reads `observation`
+    only, because a cache hit carries a rotation but no observation and must not
+    become a collision. Map the peer ledger's `rotation` explicitly here rather
+    than teaching `gaps()` the fallback.
+    """
+    if not path or not os.path.exists(path):
+        return []
+    rows = []
+    with open(path) as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            if rec.get("event") != "rotation":
+                continue
+            rid = rec.get("rotation")
+            if rid:
+                rows.append({"mirror": rec.get("mirror") or "unknown", "observation": rid})
+    return rows
+
+
 def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None):
     obs = [o for o in (call(endpoint, n, a) for n, a in intents) if not o.get("error")]
     if not obs:
@@ -243,6 +281,10 @@ def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None):
     peer = peer_observations(peer_log, {o.get("isotope") for o in obs if o.get("isotope")})
     chained = bool(peer) and all(iso in peer for iso in
                                  {o.get("isotope") for o in obs if o.get("isotope")})
+    g = gaps(obs)
+    peer_g = gaps(ledger_rows(peer_log))
+    gapless = (all(not x["missing"] and not x["duplicates"] for x in g.values())
+               and all(not x["missing"] and not x["duplicates"] for x in peer_g.values()))
     return {
         "probe": "live",
         "endpoint": endpoint,
@@ -264,14 +306,18 @@ def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None):
             "unique": len({o.get("observation") for o in obs if o.get("observation")})
             == len([o for o in obs if o.get("provider") and not o.get("cached")]),
         },
+        # Gaps are measured, not asserted: only billed observation ids enter the
+        # arithmetic, so a cache hit's rotation id cannot masquerade as a duplicate.
+        "gaps": g,
+        "peer_gaps": peer_g,
+        "gapless": gapless,
         "verdict": ("pass" if all(o.get("isotope") and o.get("provider")
                                   and o.get("observation")
                                   for o in obs if o.get("provider") and not o.get("cached"))
-                    and (chained or not peer_log) else "drift"),
-        "detail": ("every observation carried the mirror id, isotope, provider and an "
-                   "observation id; the observation id is the ledger line, so a gap is "
-                   "detectable per mirror and two mirrors of the same intent are distinguishable "
-                   "without the collector inventing an endpoint identity"),
+                    and (chained or not peer_log) and gapless else "drift"),
+        "detail": ("every billed observation carried the mirror id, isotope, provider and an "
+                   "observation id; the observation id is the ledger line, so the gaps are "
+                   "computed per mirror, and a cache hit is not counted as a duplicate"),
     }
 
 
