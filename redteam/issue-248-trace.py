@@ -206,7 +206,11 @@ def call(endpoint, name, args):
                      {"Content-Type": "application/json",
                       "Accept": "application/json, text/event-stream"})
         resp = conn.getresponse()
-        resp.read()
+        raw = resp.read()
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {}
         h = {k.lower(): v for k, v in resp.getheaders()}
         return {
             # the mirror names itself when it can; the endpoint is the fallback
@@ -217,11 +221,47 @@ def call(endpoint, name, args):
             "isotope": h.get("x-mirror-isotope"),
             "cached": h.get("x-mirror") == "cache",
             "status": resp.status,
+            "body": body,
         }
     except Exception as e:  # noqa: BLE001
         return {"mirror": "%s:%s" % (u.hostname, u.port), "error": str(e)}
     finally:
         conn.close()
+
+
+def get_status(endpoint):
+    """Read the mirror's live status, including its runtime duplicate report.
+
+    A duplicate that already exists is not visible in the observations this run
+    produced; the process knows it and `/status` is how the probe asks.
+    """
+    u = urllib.parse.urlparse(endpoint)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=15)
+    try:
+        conn.request("GET", "/status", headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        return json.loads(raw) if raw else {}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
+    finally:
+        conn.close()
+
+
+def manifest_from(obs):
+    """Pull the mirror manifest out of the free `kb.mirror.manifest` response."""
+    for o in obs:
+        result = (o.get("body") or {}).get("result") or {}
+        for item in result.get("content") or []:
+            if item.get("type") != "text":
+                continue
+            try:
+                parsed = json.loads(item.get("text") or "")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("rotation"), dict):
+                return parsed
+    return None
 
 
 def peer_observations(path, isotopes):
@@ -272,7 +312,7 @@ def ledger_rows(path):
     return rows
 
 
-def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None):
+def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None, status=None, manifest=None):
     obs = [o for o in (call(endpoint, n, a) for n, a in intents) if not o.get("error")]
     if not obs:
         return {"probe": "live", "endpoint": endpoint, "observations": 0,
@@ -285,13 +325,28 @@ def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None):
     peer_g = gaps(ledger_rows(peer_log))
     gapless = (all(not x["missing"] and not x["duplicates"] for x in g.values())
                and all(not x["missing"] and not x["duplicates"] for x in peer_g.values()))
+    if status is None:
+        status = get_status(endpoint)
+    if manifest is None:
+        manifest = manifest_from(obs)
+    status_duplicates = (status or {}).get("ledger_duplicates") or {}
+    status_clean = "error" not in (status or {}) and not status_duplicates
+    try:
+        ledger_seq = int(((manifest or {}).get("rotation") or {}).get("ledger_seq"))
+    except (TypeError, ValueError):
+        ledger_seq = None
+    last_observation = max((x["last"] for x in g.values() if x.get("last") is not None),
+                           default=None)
+    tail_complete = (ledger_seq is not None and last_observation is not None
+                     and last_observation >= ledger_seq)
     return {
         "probe": "live",
         "endpoint": endpoint,
         "peer_log": peer_log,
         "peer_observations": peer,
         "double_observed": chained,
-        "claim": "the trace tuple exists on the wire; the mirror does not name itself",
+        "claim": ("the trace tuple exists on the wire; the mirror names its cursor and its "
+                  "runtime duplicate report"),
         **counted,
         "observations_detail": obs,
         "mirror_id_present": all(o.get("mirror", "").startswith("mirror-") for o in obs),
@@ -311,13 +366,23 @@ def probe_live(endpoint, intents=LIVE_INTENTS, peer_log=None):
         "gaps": g,
         "peer_gaps": peer_g,
         "gapless": gapless,
+        # The process knows about a pre-existing collision even when this run's
+        # observations do not contain it; /status is how the probe asks.
+        "status": status,
+        "status_duplicates": status_duplicates,
+        "status_clean": status_clean,
+        "manifest_ledger_seq": ledger_seq,
+        "last_observation": last_observation,
+        "tail_complete": tail_complete,
         "verdict": ("pass" if all(o.get("isotope") and o.get("provider")
                                   and o.get("observation")
                                   for o in obs if o.get("provider") and not o.get("cached"))
-                    and (chained or not peer_log) and gapless else "drift"),
+                    and (chained or not peer_log) and gapless
+                    and status_clean and tail_complete else "drift"),
         "detail": ("every billed observation carried the mirror id, isotope, provider and an "
-                   "observation id; the observation id is the ledger line, so the gaps are "
-                   "computed per mirror, and a cache hit is not counted as a duplicate"),
+                   "observation id; the gaps are computed per mirror, a cache hit is not a "
+                   "duplicate, /status reports any pre-existing collision, and the manifest "
+                   "ledger_seq catches a truncated tail"),
     }
 
 

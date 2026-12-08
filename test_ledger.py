@@ -16,6 +16,7 @@ override.
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import json
 import multiprocessing
@@ -23,6 +24,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -187,9 +189,14 @@ class LedgerRaceTest(unittest.TestCase):
         original = trace.call
         trace.call = lambda *args, **kwargs: responses.pop(0)
         self.addCleanup(setattr, trace, "call", original)
-        report = trace.probe_live("http://127.0.0.1:9/", intents=[("a", {}), ("b", {})])
+        report = trace.probe_live(
+            "http://127.0.0.1:9/", intents=[("a", {}), ("b", {})],
+            status={"ledger_duplicates": {}},
+            manifest={"rotation": {"ledger_seq": 1}},
+        )
         self.assertEqual(report["gaps"]["mirror-a"]["duplicates"], [])
         self.assertTrue(report["gapless"])
+        self.assertTrue(report["tail_complete"])
 
     def test_live_gaps_report_a_missing_id_and_fail_the_verdict(self) -> None:
         responses = [
@@ -201,7 +208,11 @@ class LedgerRaceTest(unittest.TestCase):
         original = trace.call
         trace.call = lambda *args, **kwargs: responses.pop(0)
         self.addCleanup(setattr, trace, "call", original)
-        report = trace.probe_live("http://127.0.0.1:9/", intents=[("a", {}), ("b", {})])
+        report = trace.probe_live(
+            "http://127.0.0.1:9/", intents=[("a", {}), ("b", {})],
+            status={"ledger_duplicates": {}},
+            manifest={"rotation": {"ledger_seq": 3}},
+        )
         self.assertEqual(report["gaps"]["mirror-a"]["missing"], [2])
         self.assertEqual(report["verdict"], "drift")
 
@@ -220,10 +231,79 @@ class LedgerRaceTest(unittest.TestCase):
         original = trace.call
         trace.call = lambda *args, **kwargs: responses.pop(0)
         self.addCleanup(setattr, trace, "call", original)
-        report = trace.probe_live("http://127.0.0.1:9/", intents=[("a", {}), ("b", {})],
-                                  peer_log=str(peer))
+        report = trace.probe_live(
+            "http://127.0.0.1:9/", intents=[("a", {}), ("b", {})], peer_log=str(peer),
+            status={"ledger_duplicates": {}},
+            manifest={"rotation": {"ledger_seq": 2}},
+        )
         self.assertEqual(report["peer_gaps"]["unknown"]["missing"], [2])
         self.assertEqual(report["verdict"], "drift")
+
+    def test_live_status_reports_a_preexisting_collision(self) -> None:
+        responses = [
+            {"mirror": "mirror-a", "observation": "r000001", "rotation": "r000001",
+             "provider": "svc", "isotope": "intent.x", "cached": False},
+        ]
+        original = trace.call
+        trace.call = lambda *args, **kwargs: responses.pop(0)
+        self.addCleanup(setattr, trace, "call", original)
+        report = trace.probe_live(
+            "http://127.0.0.1:9/", intents=[("a", {})],
+            status={"ledger_duplicates": {"r000003": ["2026-01-01T00:00:01Z"]}},
+            manifest={"rotation": {"ledger_seq": 1}},
+        )
+        self.assertFalse(report["status_clean"])
+        self.assertIn("r000003", report["status_duplicates"])
+        self.assertEqual(report["verdict"], "drift")
+
+    def test_live_tail_is_incomplete_when_the_manifest_is_ahead(self) -> None:
+        responses = [
+            {"mirror": "mirror-a", "observation": "r000001", "rotation": "r000001",
+             "provider": "svc", "isotope": "intent.x", "cached": False},
+            {"mirror": "mirror-a", "observation": "r000002", "rotation": "r000002",
+             "provider": "svc", "isotope": "intent.y", "cached": False},
+        ]
+        original = trace.call
+        trace.call = lambda *args, **kwargs: responses.pop(0)
+        self.addCleanup(setattr, trace, "call", original)
+        report = trace.probe_live(
+            "http://127.0.0.1:9/", intents=[("a", {}), ("b", {})],
+            status={"ledger_duplicates": {}},
+            manifest={"rotation": {"ledger_seq": 3}},
+        )
+        self.assertEqual(report["last_observation"], 2)
+        self.assertEqual(report["manifest_ledger_seq"], 3)
+        self.assertFalse(report["tail_complete"])
+        self.assertEqual(report["verdict"], "drift")
+
+    def test_manifest_from_parses_the_tool_result(self) -> None:
+        body = {"result": {"content": [{
+            "type": "text", "text": json.dumps({"rotation": {"ledger_seq": 7}}),
+        }]}}
+        self.assertEqual(trace.manifest_from([{"body": body}])["rotation"]["ledger_seq"], 7)
+
+    def test_get_status_reads_the_runtime_duplicate_report(self) -> None:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                raw = json.dumps({"ledger_duplicates": {"r000003": ["t"]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status = trace.get_status(f"http://127.0.0.1:{server.server_port}/")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn("r000003", status["ledger_duplicates"])
 
 
 if __name__ == "__main__":

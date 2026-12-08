@@ -40,8 +40,10 @@ The fix has four parts:
 
 The trace reports `missing` and `duplicates` separately, and the live probe
 computes the same gaps. A cache hit carries a rotation id but no observation id,
-so it is not counted as a collision. A gap and a collision are different
-findings; neither is normal.
+so it is not counted as a collision. The live probe also reads `/status` and
+fails on a pre-existing `ledger_duplicates`, and compares the last observed id
+against `manifest().rotation.ledger_seq` so a truncated tail is not read as
+clean. A gap and a collision are different findings; neither is normal.
 
 ## Safety
 
@@ -72,7 +74,7 @@ python3 redteam/issue-248-trace.py --offline
 ```
 
 The test suite requires a POSIX host (`fcntl`). It runs the original 43 tests
-plus ten ledger/guard tests. The race test uses a POSIX `fork` start method and
+plus fourteen ledger/guard tests. The race test uses a POSIX `fork` start method and
 allocates 80 ids across two processes; it asserts the exact sequence
 `r000001` .. `r000080`, not merely that the ids are unique. The guard test also
 starts the default invocation with a bare `--log` filename.
@@ -82,7 +84,7 @@ starts the default invocation with a bare `--log` filename.
 ```
 mirror.py                       the loopback proxy and ledger allocator
 test_mirror.py                  the original unit suite (43 tests)
-test_ledger.py                  race, refusal, override, default-start, runtime, live-gap tests
+test_ledger.py                  race, refusal, default-start, runtime, live-gap/status/tail tests
 redteam/issue-248-trace.py      the cross-node counting and gap/collision probe
 ```
 
@@ -93,6 +95,13 @@ applied in both places. The default `--log` is `kb-mirror.jsonl` in the current
 directory; a parent directory is created only when the path has one. The
 `--db` path is optional (`KB_MIRROR_DB`), so the public copy does not carry a
 machine-specific path.
+
+The review snapshot is pinned at `51bec88da1388c73b254a2abbedcc218a06ea9fb`;
+current `main` adds the live `/status` and tail checks after that review. A CDN
+serving `main` can lag, so use the commit-pinned raw URL when the exact line
+matters:
+
+`https://raw.githubusercontent.com/james-gibson/lab-mirror/51bec88da1388c73b254a2abbedcc218a06ea9fb/mirror.py`
 
 The declaration, curve and research artifacts for local-time#248 are not in this
 repository; this repo is the ledger and trace only.

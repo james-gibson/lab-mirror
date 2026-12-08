@@ -500,7 +500,9 @@ class Mirror:
 
         The `enforcement` map is deliberate (lab-safety's rule): a field that is
         only written down says `declared`, so nobody mistakes a price list for a
-        gate. Only the two below are enforced by code paths.
+        gate. `off_surface` and `list_changed` are enforced at request time;
+        `duplicates` is enforced at start and reported at runtime; `prices` is
+        declared only.
         """
         reads: list[str] = []
         mutations: list[str] = []
@@ -721,7 +723,8 @@ class Mirror:
         `known` is the id history already seen; passing it makes a new line that
         reuses an old id visible as a duplicate instead of comparing the new
         chunk only against itself. The mirror keeps one such map for the life of
-        the process.
+        the process: duplicate recomputation is O(history) per emission, which is
+        fine at lab scale but is not a 100k-rotations-per-second design.
 
         Only records whose `event` is `rotation` are ledger lines. A cache hit can
         carry the rotation id of the call that filled it, so keying on the field
