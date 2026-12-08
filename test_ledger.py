@@ -205,6 +205,26 @@ class LedgerRaceTest(unittest.TestCase):
         self.assertEqual(report["gaps"]["mirror-a"]["missing"], [2])
         self.assertEqual(report["verdict"], "drift")
 
+    def test_live_peer_ledger_gap_is_computed(self) -> None:
+        peer = Path(self.tmp.name) / "peer.jsonl"
+        peer.write_text("".join(json.dumps({
+            "event": "rotation", "rotation": rid, "isotope": iso,
+        }) + "\n" for rid, iso in [("r000001", "intent.x"), ("r000003", "intent.y")]),
+            encoding="utf-8")
+        responses = [
+            {"mirror": "mirror-a", "observation": "r000001", "rotation": "r000001",
+             "provider": "svc", "isotope": "intent.x", "cached": False},
+            {"mirror": "mirror-a", "observation": "r000002", "rotation": "r000002",
+             "provider": "svc", "isotope": "intent.y", "cached": False},
+        ]
+        original = trace.call
+        trace.call = lambda *args, **kwargs: responses.pop(0)
+        self.addCleanup(setattr, trace, "call", original)
+        report = trace.probe_live("http://127.0.0.1:9/", intents=[("a", {}), ("b", {})],
+                                  peer_log=str(peer))
+        self.assertEqual(report["peer_gaps"]["unknown"]["missing"], [2])
+        self.assertEqual(report["verdict"], "drift")
+
 
 if __name__ == "__main__":
     unittest.main()

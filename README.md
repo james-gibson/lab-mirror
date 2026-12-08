@@ -72,7 +72,7 @@ python3 redteam/issue-248-trace.py --offline
 ```
 
 The test suite requires a POSIX host (`fcntl`). It runs the original 43 tests
-plus nine ledger/guard tests. The race test uses a POSIX `fork` start method and
+plus ten ledger/guard tests. The race test uses a POSIX `fork` start method and
 allocates 80 ids across two processes; it asserts the exact sequence
 `r000001` .. `r000080`, not merely that the ids are unique. The guard test also
 starts the default invocation with a bare `--log` filename.
